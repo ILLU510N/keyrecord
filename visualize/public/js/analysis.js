@@ -127,8 +127,8 @@ const Analysis = {
     return '';
   },
 
-  async fetchJson(url, options) {
-    return ApiCache.fetchJson(url, options);
+  async fetchJson(url) {
+    return ApiCache.fetchJson(url);
   },
 
   async fetchRows(url) {
@@ -138,16 +138,6 @@ const Analysis = {
     } catch (error) {
       console.error('加载分析数据失败 ' + url + ':', error);
       return { rows: [], error };
-    }
-  },
-
-  async loadInto(elementId, url, render) {
-    try {
-      const rows = await this.fetchJson(url);
-      render(Array.isArray(rows) ? rows : []);
-    } catch (error) {
-      console.error('加载失败 ' + url + ':', error);
-      render([]);
     }
   },
 
@@ -307,18 +297,6 @@ const Analysis = {
     container.appendChild(list);
   },
 
-  async loadCombos(rangeQuery) {
-    const list = this.elements['combo-list'];
-    if (!list) return;
-    try {
-      const rows = await this.fetchJson('/api/combos' + rangeQuery + (rangeQuery ? '&' : '?') + 'limit=8');
-      this.renderCombos(Array.isArray(rows) ? rows : []);
-    } catch (error) {
-      console.error('加载组合统计失败:', error);
-      this.renderCombos([]);
-    }
-  },
-
   renderCombos(rows) {
     const list = this.elements['combo-list'];
     if (!list) return;
@@ -355,24 +333,6 @@ const Analysis = {
     } else {
       this.setText('activity-peak-date', '—');
       this.setText('activity-peak-detail', '0 次');
-    }
-  },
-
-  async loadSpeed(date) {
-    this.setText('speed-status', '加载中...');
-    if (!date) {
-      this.renderSpeed([]);
-      this.setText('speed-status', '请选择单日范围');
-      return;
-    }
-    try {
-      const rows = await this.fetchJson('/api/speed?date=' + encodeURIComponent(date) + '&bucket=5');
-      this.renderSpeed(Array.isArray(rows) ? rows : []);
-      this.setText('speed-status', rows.length > 0 ? '每 5 分钟聚合' : '暂无数据');
-    } catch (error) {
-      console.error('加载速度曲线失败:', error);
-      this.renderSpeed([]);
-      this.setText('speed-status', '加载失败');
     }
   },
 
@@ -465,8 +425,7 @@ const Analysis = {
     try {
       this.timeline.loading = true;
       const events = await this.fetchJson(
-        '/api/timeline?date=' + encodeURIComponent(date) + '&limit=5000',
-        { storage: false, ttlMs: 10000 }
+        '/api/timeline?date=' + encodeURIComponent(date) + '&limit=5000'
       );
       this.timeline.events = Array.isArray(events) ? events : [];
       this.timeline.loadedDate = date;

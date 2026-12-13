@@ -1,62 +1,115 @@
 #include "platform/capture_backend.h"
 
+#include "key_metadata.h"
 #include "platform/macos_keymap.h"
 #include "platform/platform_util.h"
+#include "platform/virtual_keys.h"
 
 #include <ApplicationServices/ApplicationServices.h>
 #import <AppKit/AppKit.h>
+#include <dispatch/dispatch.h>
 
 #include <atomic>
 #include <chrono>
 #include <csignal>
-#include <string>
+#include <cstdint>
+#include <mutex>
 
 namespace {
 
-constexpr CFTimeInterval STOP_TIMER_INTERVAL = 0.25;
+// Darwin IOKit 左右修饰键设备标志位（避免引入额外内核头）。
+constexpr CGEventFlags kDeviceLCtrlMask = 0x00000001;
+constexpr CGEventFlags kDeviceLShiftMask = 0x00000002;
+constexpr CGEventFlags kDeviceRShiftMask = 0x00000004;
+constexpr CGEventFlags kDeviceLCmdMask = 0x00000008;
+constexpr CGEventFlags kDeviceRCmdMask = 0x00000010;
+constexpr CGEventFlags kDeviceLAltMask = 0x00000020;
+constexpr CGEventFlags kDeviceRAltMask = 0x00000040;
+constexpr CGEventFlags kDeviceRCtrlMask = 0x00002000;
+constexpr CGEventFlags kAnyDeviceModMask =
+    kDeviceLCtrlMask | kDeviceRCtrlMask |
+    kDeviceLShiftMask | kDeviceRShiftMask |
+    kDeviceLAltMask | kDeviceRAltMask |
+    kDeviceLCmdMask | kDeviceRCmdMask;
 
-std::atomic_flag stopRequested = ATOMIC_FLAG_INIT;
-std::atomic<CFRunLoopRef> captureRunLoop = nullptr;
+std::mutex stopControlMutex;
+CFRunLoopRef captureRunLoop = nullptr;
+CFRunLoopSourceRef stopSource = nullptr;
 CFMachPortRef eventTap = nullptr;
 const keyrecord::KeyEventCallback* eventCallback = nullptr;
 
-void handleStopSignal(int) {
-    stopRequested.test_and_set(std::memory_order_relaxed);
+std::uint8_t extractMacModifiers(CGEventFlags flags) noexcept {
+    std::uint8_t mods = 0;
+    if ((flags & kCGEventFlagMaskControl) != 0) mods |= keyrecord::kModCtrl;
+    if ((flags & kCGEventFlagMaskShift) != 0) mods |= keyrecord::kModShift;
+    if ((flags & kCGEventFlagMaskAlternate) != 0) mods |= keyrecord::kModAlt;
+    if ((flags & kCGEventFlagMaskCommand) != 0) mods |= keyrecord::kModWin;
+    return mods;
 }
 
-class SignalHandlerGuard {
-public:
-    bool install() {
-        struct sigaction action = {};
-        action.sa_handler = handleStopSignal;
-        sigemptyset(&action.sa_mask);
-
-        if (sigaction(SIGINT, &action, &oldInterrupt_) != 0) {
+bool isFlagKeyDown(keyrecord::KeyCode vkCode, CGEventFlags flags) noexcept {
+    const bool hasDeviceBits = (flags & kAnyDeviceModMask) != 0;
+    switch (vkCode) {
+        case keyrecord::vk::LControl:
+            return hasDeviceBits
+                ? (flags & kDeviceLCtrlMask) != 0
+                : (flags & kCGEventFlagMaskControl) != 0;
+        case keyrecord::vk::RControl:
+            return hasDeviceBits
+                ? (flags & kDeviceRCtrlMask) != 0
+                : (flags & kCGEventFlagMaskControl) != 0;
+        case keyrecord::vk::LShift:
+            return hasDeviceBits
+                ? (flags & kDeviceLShiftMask) != 0
+                : (flags & kCGEventFlagMaskShift) != 0;
+        case keyrecord::vk::RShift:
+            return hasDeviceBits
+                ? (flags & kDeviceRShiftMask) != 0
+                : (flags & kCGEventFlagMaskShift) != 0;
+        case keyrecord::vk::LMenu:
+            return hasDeviceBits
+                ? (flags & kDeviceLAltMask) != 0
+                : (flags & kCGEventFlagMaskAlternate) != 0;
+        case keyrecord::vk::RMenu:
+            return hasDeviceBits
+                ? (flags & kDeviceRAltMask) != 0
+                : (flags & kCGEventFlagMaskAlternate) != 0;
+        case keyrecord::vk::LWin:
+            return hasDeviceBits
+                ? (flags & kDeviceLCmdMask) != 0
+                : (flags & kCGEventFlagMaskCommand) != 0;
+        case keyrecord::vk::RWin:
+            return hasDeviceBits
+                ? (flags & kDeviceRCmdMask) != 0
+                : (flags & kCGEventFlagMaskCommand) != 0;
+        case keyrecord::vk::Capital:
+            return (flags & kCGEventFlagMaskAlphaShift) != 0;
+        default:
             return false;
-        }
-        interruptInstalled_ = true;
-        if (sigaction(SIGTERM, &action, &oldTerminate_) != 0) {
-            return false;
-        }
-        terminateInstalled_ = true;
-        return true;
     }
+}
 
-    ~SignalHandlerGuard() {
-        if (terminateInstalled_) {
-            sigaction(SIGTERM, &oldTerminate_, nullptr);
-        }
-        if (interruptInstalled_) {
-            sigaction(SIGINT, &oldInterrupt_, nullptr);
+void triggerAppKitStop() {
+    @autoreleasepool {
+        [NSApp stop:nil];
+        NSEvent* wakeEvent = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                                location:NSMakePoint(0, 0)
+                                           modifierFlags:0
+                                               timestamp:0
+                                            windowNumber:0
+                                                 context:nil
+                                                 subtype:0
+                                                   data1:0
+                                                   data2:0];
+        if (wakeEvent) {
+            [NSApp postEvent:wakeEvent atStart:YES];
         }
     }
+}
 
-private:
-    struct sigaction oldInterrupt_ = {};
-    struct sigaction oldTerminate_ = {};
-    bool interruptInstalled_ = false;
-    bool terminateInstalled_ = false;
-};
+void stopRunLoopSourceCallback(void*) {
+    triggerAppKitStop();
+}
 
 CGEventRef captureCallback(
     CGEventTapProxy,
@@ -71,23 +124,45 @@ CGEventRef captureCallback(
         return event;
     }
 
-    if ((type == kCGEventKeyDown || type == kCGEventFlagsChanged) && eventCallback) {
-        auto nativeCode = static_cast<int>(
-            CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
-        keyrecord::KeyCode vkCode = keyrecord::macVirtualKeyToVk(nativeCode);
-        const bool isKeyDown = type == kCGEventKeyDown ||
-            CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, nativeCode);
-        if (vkCode != 0 && isKeyDown) {
-            (*eventCallback)(vkCode, std::chrono::system_clock::now());
+    if (!eventCallback) {
+        return event;
+    }
+
+    if (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged) {
+        if (type == kCGEventKeyDown &&
+            CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0) {
+            return event;
         }
+
+        const auto nativeCode = static_cast<int>(
+            CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode));
+        const keyrecord::KeyCode vkCode = keyrecord::macVirtualKeyToVk(nativeCode);
+        if (vkCode == 0 || vkCode > 255) {
+            return event;
+        }
+
+        const CGEventFlags flags = CGEventGetFlags(event);
+        const std::uint8_t mods = extractMacModifiers(flags);
+        bool isDown = false;
+        if (type == kCGEventKeyDown) {
+            isDown = true;
+        } else if (type == kCGEventKeyUp) {
+            isDown = false;
+        } else {
+            isDown = isFlagKeyDown(vkCode, flags);
+        }
+
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        (*eventCallback)(keyrecord::RawKeyEvent{
+            nowMs,
+            vkCode,
+            isDown,
+            true,
+            mods,
+        });
     }
     return event;
-}
-
-void stopTimerCallback(CFRunLoopTimerRef, void*) {
-    if (stopRequested.test(std::memory_order_relaxed)) {
-        [NSApp stop:nil];
-    }
 }
 
 } // namespace
@@ -95,7 +170,6 @@ void stopTimerCallback(CFRunLoopTimerRef, void*) {
 namespace keyrecord {
 
 int runCaptureLoop(const KeyEventCallback& callback) {
-    stopRequested.clear(std::memory_order_relaxed);
     if (!CGPreflightListenEventAccess() && !CGRequestListenEventAccess()) {
         debugLog(
             "KeyRecord: Input Monitoring permission is required; enable KeyRecord "
@@ -103,15 +177,11 @@ int runCaptureLoop(const KeyEventCallback& callback) {
         return 1;
     }
 
-    SignalHandlerGuard signalHandlers;
-    if (!signalHandlers.install()) {
-        debugLog("KeyRecord: failed to install signal handlers\n");
-        return 1;
-    }
-
     eventCallback = &callback;
-    CGEventMask eventMask =
-        CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventFlagsChanged);
+    const CGEventMask eventMask =
+        CGEventMaskBit(kCGEventKeyDown) |
+        CGEventMaskBit(kCGEventKeyUp) |
+        CGEventMaskBit(kCGEventFlagsChanged);
     eventTap = CGEventTapCreate(
         kCGSessionEventTap,
         kCGHeadInsertEventTap,
@@ -120,15 +190,14 @@ int runCaptureLoop(const KeyEventCallback& callback) {
         captureCallback,
         nullptr);
     if (!eventTap) {
-        debugLog(
-            "KeyRecord: failed to create event tap; verify Input Monitoring permission\n");
+        debugLog("KeyRecord: failed to create event tap; verify Input Monitoring permission\n");
         eventCallback = nullptr;
         return 1;
     }
 
-    CFRunLoopSourceRef eventSource =
+    CFRunLoopSourceRef tapSource =
         CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0);
-    if (!eventSource) {
+    if (!tapSource) {
         debugLog("KeyRecord: failed to create event-tap run-loop source\n");
         CFRelease(eventTap);
         eventTap = nullptr;
@@ -136,38 +205,70 @@ int runCaptureLoop(const KeyEventCallback& callback) {
         return 1;
     }
 
-    CFRunLoopTimerContext timerContext = {};
-    CFRunLoopTimerRef stopTimer = CFRunLoopTimerCreate(
-        kCFAllocatorDefault,
-        CFAbsoluteTimeGetCurrent() + STOP_TIMER_INTERVAL,
-        STOP_TIMER_INTERVAL,
-        0,
-        0,
-        stopTimerCallback,
-        &timerContext);
-    if (!stopTimer) {
-        debugLog("KeyRecord: failed to create stop timer\n");
-        CFRelease(eventSource);
+    CFRunLoopSourceContext stopCtx = {};
+    stopCtx.perform = stopRunLoopSourceCallback;
+    CFRunLoopSourceRef wakeSource =
+        CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &stopCtx);
+    if (!wakeSource) {
+        debugLog("KeyRecord: failed to create stop run-loop source\n");
+        CFRelease(tapSource);
         CFRelease(eventTap);
         eventTap = nullptr;
         eventCallback = nullptr;
         return 1;
     }
 
+    // 使用 GCD 信号源替代 250ms 轮询定时器，后台空闲零唤醒。
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    dispatch_source_t sigIntSource = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+    dispatch_source_t sigTermSource = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    if (sigIntSource) {
+        dispatch_source_set_event_handler(sigIntSource, ^{
+            triggerAppKitStop();
+        });
+        dispatch_resume(sigIntSource);
+    }
+    if (sigTermSource) {
+        dispatch_source_set_event_handler(sigTermSource, ^{
+            triggerAppKitStop();
+        });
+        dispatch_resume(sigTermSource);
+    }
+
     CFRunLoopRef runLoop = CFRunLoopGetCurrent();
-    captureRunLoop.store(runLoop, std::memory_order_release);
-    CFRunLoopAddSource(runLoop, eventSource, kCFRunLoopCommonModes);
-    CFRunLoopAddTimer(runLoop, stopTimer, kCFRunLoopCommonModes);
+    {
+        std::lock_guard<std::mutex> lock(stopControlMutex);
+        stopSource = wakeSource;
+        captureRunLoop = runLoop;
+    }
+    CFRunLoopAddSource(runLoop, tapSource, kCFRunLoopCommonModes);
+    CFRunLoopAddSource(runLoop, wakeSource, kCFRunLoopCommonModes);
     CGEventTapEnable(eventTap, true);
-    // NSApplication 负责派发状态栏菜单事件，底层仍使用加入事件 Tap 的主 CFRunLoop。
+
     [NSApp run];
 
-    captureRunLoop.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(stopControlMutex);
+        captureRunLoop = nullptr;
+        stopSource = nullptr;
+    }
+    if (sigTermSource) {
+        dispatch_source_cancel(sigTermSource);
+    }
+    if (sigIntSource) {
+        dispatch_source_cancel(sigIntSource);
+    }
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+
     CGEventTapEnable(eventTap, false);
-    CFRunLoopRemoveTimer(runLoop, stopTimer, kCFRunLoopCommonModes);
-    CFRunLoopRemoveSource(runLoop, eventSource, kCFRunLoopCommonModes);
-    CFRelease(stopTimer);
-    CFRelease(eventSource);
+    CFRunLoopRemoveSource(runLoop, wakeSource, kCFRunLoopCommonModes);
+    CFRunLoopRemoveSource(runLoop, tapSource, kCFRunLoopCommonModes);
+    CFRelease(wakeSource);
+    CFRelease(tapSource);
     CFRelease(eventTap);
     eventTap = nullptr;
     eventCallback = nullptr;
@@ -175,13 +276,10 @@ int runCaptureLoop(const KeyEventCallback& callback) {
 }
 
 void requestStopCapture() {
-    stopRequested.test_and_set(std::memory_order_relaxed);
-    CFRunLoopRef runLoop = captureRunLoop.load(std::memory_order_acquire);
-    if (runLoop) {
-        [NSApp performSelectorOnMainThread:@selector(stop:)
-                               withObject:nil
-                            waitUntilDone:NO];
-        CFRunLoopWakeUp(runLoop);
+    std::lock_guard<std::mutex> lock(stopControlMutex);
+    if (stopSource && captureRunLoop) {
+        CFRunLoopSourceSignal(stopSource);
+        CFRunLoopWakeUp(captureRunLoop);
     }
 }
 

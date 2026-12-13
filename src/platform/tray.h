@@ -8,7 +8,7 @@ using TrayActionCallback = std::function<void()>;
 using TrayExitCallback = TrayActionCallback;
 using TrayOpenVisualizationCallback = TrayActionCallback;
 
-// 初始化当前平台的常驻入口。openVisualizationCallback 目前仅由 Windows 菜单使用。
+// 初始化当前平台的常驻入口（Windows 系统托盘与 macOS 状态栏菜单均支持打开可视化页面）。
 bool initializeTray(
     TrayExitCallback exitCallback,
     TrayOpenVisualizationCallback openVisualizationCallback);

@@ -1,22 +1,50 @@
 #include "app_config.h"
 
-#include "config_path.h"
-
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace keyrecord {
-
 namespace {
+
+std::optional<std::filesystem::path> tryGetHomeDir() {
+#ifdef _WIN32
+    const wchar_t* home = _wgetenv(L"USERPROFILE");
+    if (!home || home[0] == L'\0') {
+        return std::nullopt;
+    }
+    return std::filesystem::path(home);
+#else
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] == '\0') {
+        return std::nullopt;
+    }
+    return utf8ToPath(home);
+#endif
+}
+
+std::filesystem::path getHomeDir() {
+    const auto home = tryGetHomeDir();
+    if (!home) {
+        throw std::runtime_error("Failed to get user home directory");
+    }
+    return *home;
+}
+
+std::filesystem::path getDefaultConfigDirPath() {
+    return getHomeDir() / ".config" / "keyrecord";
+}
 
 std::string trim(const std::string& text) {
     const auto begin = text.find_first_not_of(" \t\r\n");
     if (begin == std::string::npos) {
-        return std::string();
+        return {};
     }
     const auto end = text.find_last_not_of(" \t\r\n");
     return text.substr(begin, end - begin + 1);
@@ -29,13 +57,12 @@ std::string toLower(std::string text) {
     return text;
 }
 
-// 解析端口：必须是 1..65535 的纯十进制数字，否则返回 nullopt。
 std::optional<unsigned short> parsePort(const std::string& value) {
     if (value.empty()) {
         return std::nullopt;
     }
     unsigned long parsed = 0;
-    for (char c : value) {
+    for (const char c : value) {
         if (c < '0' || c > '9') {
             return std::nullopt;
         }
@@ -56,13 +83,87 @@ void appendWarning(std::string* warnings, int lineNumber, const std::string& rea
     }
 }
 
+std::string formatVisualizationUrl(std::string address, unsigned short port) {
+    if (address == "0.0.0.0") {
+        address = "127.0.0.1";
+    } else if (address == "::") {
+        address = "::1";
+    }
+    if (address.find(':') != std::string::npos) {
+        return "http://[" + address + "]:" + std::to_string(port) + "/";
+    }
+    return "http://" + address + ":" + std::to_string(port) + "/";
+}
+
 } // namespace
+
+std::filesystem::path utf8ToPath(std::string_view utf8) {
+    return std::filesystem::path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
+std::string pathToUtf8(const std::filesystem::path& path) {
+    const auto u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+std::string getConfigDir() {
+    const auto configPath = getDefaultConfigDirPath();
+    std::error_code error;
+    std::filesystem::create_directories(configPath, error);
+    std::error_code statError;
+    const bool isDirectory = std::filesystem::is_directory(configPath, statError);
+    if (error || statError || !isDirectory) {
+        throw std::runtime_error(
+            "Failed to create config directory '" + pathToUtf8(configPath) +
+            "': " + (error ? error.message() :
+                      statError ? statError.message() : "path is not a directory"));
+    }
+    return pathToUtf8(configPath);
+}
+
+std::string defaultDatabaseFileName() {
+    return "keyrecord.db";
+}
+
+std::string getDefaultDatabasePath() {
+    return pathToUtf8(getDefaultConfigDirPath() / defaultDatabaseFileName());
+}
+
+std::string getDefaultConfigFilePath() {
+    return pathToUtf8(getDefaultConfigDirPath() / "config.ini");
+}
+
+bool ensureParentDirectoryExists(const std::string& filePath, std::string* errorMessage) {
+    if (errorMessage) {
+        errorMessage->clear();
+    }
+
+    const auto parent = utf8ToPath(filePath).parent_path();
+    if (parent.empty()) {
+        return true;
+    }
+
+    std::error_code createEc;
+    std::filesystem::create_directories(parent, createEc);
+
+    std::error_code statEc;
+    if (std::filesystem::is_directory(parent, statEc)) {
+        return true;
+    }
+
+    if (errorMessage) {
+        *errorMessage = "failed to create database directory '" + pathToUtf8(parent) + "'";
+        if (createEc) {
+            *errorMessage += ": " + createEc.message();
+        }
+    }
+    return false;
+}
 
 ConfigFileValues parseConfigText(const std::string& text, std::string* warnings) {
     ConfigFileValues values;
-
     std::string content = text;
-    // 去除可能存在的 UTF-8 BOM（Windows 记事本另存为 UTF-8 会写入）。
     if (content.size() >= 3 &&
         static_cast<unsigned char>(content[0]) == 0xEF &&
         static_cast<unsigned char>(content[1]) == 0xBB &&
@@ -70,8 +171,8 @@ ConfigFileValues parseConfigText(const std::string& text, std::string* warnings)
         content.erase(0, 3);
     }
 
-    std::optional<std::string> dbPathRaw;   // [storage] db_path
-    std::optional<std::string> dbDirRaw;    // [storage] db_dir
+    std::optional<std::string> dbPathRaw;
+    std::optional<std::string> dbDirRaw;
 
     std::istringstream stream(content);
     std::string line;
@@ -127,38 +228,35 @@ ConfigFileValues parseConfigText(const std::string& text, std::string* warnings)
                 dbDirRaw = value;
             }
         }
-        // 其余未识别的节/键静默忽略，便于后续新增配置项时向前兼容。
     }
 
-    // db_path（完整文件路径）优先于 db_dir（仅目录，文件名固定）。
     if (dbPathRaw) {
         values.dbPath = *dbPathRaw;
     } else if (dbDirRaw) {
-        values.dbPath =
-            (std::filesystem::path(*dbDirRaw) / defaultDatabaseFileName()).string();
+        values.dbPath = pathToUtf8(utf8ToPath(*dbDirRaw) / defaultDatabaseFileName());
     }
 
     return values;
 }
 
 ConfigFileValues parseConfigFile(const std::string& path, std::string* warnings) {
+    if (path.empty()) {
+        return {};
+    }
+    const auto fsPath = utf8ToPath(path);
     std::error_code ec;
-    if (path.empty() || !std::filesystem::exists(path, ec) || ec) {
-        return ConfigFileValues();
+    if (!std::filesystem::exists(fsPath, ec) || ec) {
+        return {};
     }
 
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(fsPath, std::ios::binary);
     if (!file) {
-        return ConfigFileValues();
+        return {};
     }
 
     std::ostringstream buffer;
     buffer << file.rdbuf();
     return parseConfigText(buffer.str(), warnings);
-}
-
-std::string getDefaultConfigFilePath() {
-    return (std::filesystem::path(getConfigDir()) / "config.ini").string();
 }
 
 std::string resolveDatabasePath() {
@@ -167,6 +265,89 @@ std::string resolveDatabasePath() {
         return *values.dbPath;
     }
     return getDefaultDatabasePath();
+}
+
+void applyConfigFileValues(ServerConfig& config, const ConfigFileValues& values) {
+    if (values.address) {
+        config.address = *values.address;
+    }
+    if (values.port) {
+        config.port = *values.port;
+    }
+    if (values.dbPath) {
+        config.dbPath = *values.dbPath;
+    }
+}
+
+ServerConfig resolveServerConfig() {
+    ServerConfig config;
+    config.dbPath = getDefaultDatabasePath();
+    applyConfigFileValues(config, parseConfigFile(getDefaultConfigFilePath()));
+    return config;
+}
+
+std::optional<AppLaunchOptions> parseCommandLine(
+    int argc,
+    const char* const argv[],
+    std::string* errorMessage) {
+    if (errorMessage) {
+        errorMessage->clear();
+    }
+
+    AppLaunchOptions options;
+    if (argc <= 1) {
+        options.mode = RunMode::Capture;
+        options.serverConfig = resolveServerConfig();
+        return options;
+    }
+
+    if (!argv || !argv[1] || std::string_view(argv[1]) != "--server" || argc > 3) {
+        if (errorMessage) {
+            *errorMessage = "usage: keyrecord [--server [db_path]]";
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::string> cliDbPath;
+    if (argc == 3) {
+        if (!argv[2] || argv[2][0] == '\0') {
+            if (errorMessage) {
+                *errorMessage = "db_path must not be empty";
+            }
+            return std::nullopt;
+        }
+        cliDbPath = argv[2];
+    }
+
+    options.mode = RunMode::Server;
+    if (cliDbPath) {
+        if (const auto home = tryGetHomeDir()) {
+            const std::string cfgPath = pathToUtf8(*home / ".config" / "keyrecord" / "config.ini");
+            applyConfigFileValues(options.serverConfig, parseConfigFile(cfgPath));
+        }
+        options.serverConfig.dbPath = *cliDbPath;
+    } else {
+        options.serverConfig = resolveServerConfig();
+    }
+
+    return options;
+}
+
+std::string buildVisualizationPageUrl(const ConfigFileValues& values) {
+    return formatVisualizationUrl(
+        values.address.value_or(DEFAULT_SERVER_ADDRESS),
+        values.port.value_or(DEFAULT_SERVER_PORT));
+}
+
+std::string buildVisualizationPageUrl(const ServerConfig& config) {
+    return formatVisualizationUrl(config.address, config.port);
+}
+
+std::string buildServerStartupBanner(const ServerConfig& config) {
+    std::string banner = "KeyRecord visualization server starting\n";
+    banner += "Listen address: http://" + config.address + ":" + std::to_string(config.port) + "\n";
+    banner += "Database path: " + config.dbPath + "\n";
+    return banner;
 }
 
 } // namespace keyrecord

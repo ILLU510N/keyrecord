@@ -1,3 +1,5 @@
 #pragma once
 
-int runKeyrecordApp();
+#include <string>
+
+int runKeyrecordCaptureApp(const std::string& dbPath);

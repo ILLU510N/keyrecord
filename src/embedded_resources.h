@@ -10,6 +10,7 @@ namespace keyrecord {
 struct EmbeddedResource {
     std::string_view path;
     std::string_view contentType;
+    std::string_view etag;
     std::span<const unsigned char> data;
 };
 

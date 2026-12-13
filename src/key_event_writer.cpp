@@ -1,333 +1,357 @@
 #include "key_event_writer.h"
 
-#include "key_names.h"
+#include "key_metadata.h"
 #include "platform/platform_util.h"
+#include "platform/virtual_keys.h"
 
 #include <sqlite3.h>
 
 #include <algorithm>
-#include <condition_variable>
-#include <cstdio>
-#include <deque>
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
 #include <exception>
 #include <mutex>
+#include <optional>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+namespace keyrecord {
 namespace {
 
-constexpr size_t BATCH_SIZE = 100;
+constexpr std::size_t RING_CAPACITY = 16384;
+constexpr std::size_t RING_MASK = RING_CAPACITY - 1;
+constexpr std::size_t BATCH_TRIGGER_SIZE = 100;
+constexpr std::size_t MAX_BATCH_DRAIN = 512;
 constexpr auto FLUSH_INTERVAL = std::chrono::seconds(1);
 constexpr int MAX_WRITE_ATTEMPTS = 3;
 constexpr auto WRITE_RETRY_DELAY = std::chrono::milliseconds(100);
+constexpr std::int64_t IDLE_RESYNC_MS = 5000;
 
-struct KeyEvent {
-    keyrecord::KeyCode vkCode;
-    std::chrono::system_clock::time_point eventTime;
+enum WaitMode : int { kWaitNone = 0, kWaitAny = 1, kWaitBatch = 2 };
+
+struct PreparedEvent {
+    std::int64_t tsMs = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    std::uint8_t vk = 0;
+    std::uint8_t comboMods = 0;
 };
 
-sqlite3* db = nullptr;
-sqlite3_stmt* insertStmt = nullptr;
-sqlite3_stmt* upsertDailyKeyStmt = nullptr;
-sqlite3_stmt* upsertDailyHourStmt = nullptr;
-std::mutex queueMutex;
-std::condition_variable queueCv;
-std::deque<KeyEvent> keyQueue;
-std::thread writerThread;
-bool writerStopRequested = false;
-keyrecord::WriterState writerState = keyrecord::WriterState::Stopped;
-keyrecord::WriterFailureCallback writerFailureCallback;
+class PhysicalKeyStateMachine {
+public:
+    struct RecordedKey {
+        std::int64_t timestampMs;
+        std::uint8_t vk;
+        std::uint8_t comboMods;
+    };
 
-void logError(const std::string& message) {
-    keyrecord::debugLog("KeyRecord: " + message + "\n");
+    void reset() noexcept {
+        heldKeys_.reset();
+        activeMods_ = 0;
+        lastEventMs_ = 0;
+        hasLastEvent_ = false;
+    }
+
+    std::optional<RecordedKey> transition(const RawKeyEvent& raw) noexcept {
+        if (raw.vkCode == 0 || raw.vkCode > 255) return std::nullopt;
+        const auto vk = static_cast<std::uint8_t>(raw.vkCode);
+
+        if (!hasLastEvent_ ||
+            (raw.timestampMs - lastEventMs_ > IDLE_RESYNC_MS) ||
+            (raw.timestampMs < lastEventMs_ - IDLE_RESYNC_MS)) {
+            heldKeys_.reset();
+            activeMods_ = 0;
+        }
+        lastEventMs_ = raw.timestampMs;
+        hasLastEvent_ = true;
+
+        if (raw.osModsAuthoritative) {
+            const auto snap = static_cast<std::uint8_t>(raw.osModsSnapshot & 0x0F);
+            activeMods_ = snap;
+            if ((snap & kModCtrl) == 0) {
+                heldKeys_.reset(vk::Control);
+                heldKeys_.reset(vk::LControl);
+                heldKeys_.reset(vk::RControl);
+            }
+            if ((snap & kModShift) == 0) {
+                heldKeys_.reset(vk::Shift);
+                heldKeys_.reset(vk::LShift);
+                heldKeys_.reset(vk::RShift);
+            }
+            if ((snap & kModAlt) == 0) {
+                heldKeys_.reset(vk::Menu);
+                heldKeys_.reset(vk::LMenu);
+                heldKeys_.reset(vk::RMenu);
+            }
+            if ((snap & kModWin) == 0) {
+                heldKeys_.reset(vk::LWin);
+                heldKeys_.reset(vk::RWin);
+            }
+        }
+
+        if (!raw.isDown) {
+            heldKeys_.reset(vk);
+            if (isModifierKey(vk) && !raw.osModsAuthoritative) {
+                activeMods_ = recomputeMods();
+            }
+            return std::nullopt;
+        }
+        if (heldKeys_.test(vk)) return std::nullopt;
+
+        heldKeys_.set(vk);
+        if (const std::uint8_t modBit = getModifierMask(vk); modBit != kModNone) {
+            if (!raw.osModsAuthoritative) activeMods_ |= modBit;
+            return RecordedKey{raw.timestampMs, vk, 0};
+        }
+        return RecordedKey{raw.timestampMs, vk, activeMods_};
+    }
+
+private:
+    std::uint8_t recomputeMods() const noexcept {
+        std::uint8_t m = 0;
+        if (heldKeys_.test(vk::Control) || heldKeys_.test(vk::LControl) || heldKeys_.test(vk::RControl)) m |= kModCtrl;
+        if (heldKeys_.test(vk::Shift) || heldKeys_.test(vk::LShift) || heldKeys_.test(vk::RShift)) m |= kModShift;
+        if (heldKeys_.test(vk::Menu) || heldKeys_.test(vk::LMenu) || heldKeys_.test(vk::RMenu)) m |= kModAlt;
+        if (heldKeys_.test(vk::LWin) || heldKeys_.test(vk::RWin)) m |= kModWin;
+        return m;
+    }
+
+    std::bitset<256> heldKeys_;
+    std::uint8_t activeMods_ = 0;
+    std::int64_t lastEventMs_ = 0;
+    bool hasLastEvent_ = false;
+};
+
+alignas(64) std::atomic<std::uint64_t> ringHead{0};
+alignas(64) std::atomic<std::uint64_t> ringTail{0};
+std::array<RawKeyEvent, RING_CAPACITY> ringBuffer{};
+
+std::atomic<bool> acceptingEvents{false};
+std::atomic<bool> stopRequested{false};
+std::atomic<int> waitMode{kWaitNone};
+std::counting_semaphore<RING_CAPACITY> wakeSemaphore{0};
+std::atomic<WriterState> currentWriterState{WriterState::Stopped};
+std::atomic<std::uint64_t> globalWriteEpoch{1};
+
+std::mutex lifecycleMutex;
+std::thread writerThread;
+WriterFailureCallback writerFailureCallback;
+std::string lastWriterError;
+std::string preservedBatchDbPath;
+std::vector<PreparedEvent> preservedBatch;
+PhysicalKeyStateMachine stateMachine;
+
+sqlite3* db = nullptr;
+std::array<sqlite3_stmt*, 5> writeStmts{};
+
+void setWriterError(std::string message) {
+    debugLog("KeyRecord: " + message + "\n");
+    lastWriterError = std::move(message);
 }
 
 bool execSQL(const char* sql) {
     char* error = nullptr;
-    int rc = sqlite3_exec(db, sql, nullptr, nullptr, &error);
-    if (rc != SQLITE_OK) {
-        std::string message = error ? error : sqlite3_errmsg(db);
-        logError("SQL execution failed: " + message);
+    if (sqlite3_exec(db, sql, nullptr, nullptr, &error) != SQLITE_OK) {
+        std::string msg = error ? error : (db ? sqlite3_errmsg(db) : "sqlite exec error");
         sqlite3_free(error);
+        setWriterError("SQL execution failed: " + msg);
         return false;
     }
     return true;
 }
 
-bool backfillSummaryTables();
-
-bool initDB(const std::string& dbPath) {
-    if (db) {
-        return true;
-    }
-
-    // sqlite3_open 不会创建缺失的父目录；若配置的 db_path/db_dir 指向尚不存在的
-    // 目录，需先建好目录，否则打开数据库会直接失败导致采集端无法启动。
-    std::string dirError;
-    if (!keyrecord::ensureParentDirectoryExists(dbPath, &dirError)) {
-        logError("prepare database directory failed: " + dirError);
-        return false;
-    }
-
-    int rc = sqlite3_open(dbPath.c_str(), &db);
-    if (rc != SQLITE_OK) {
-        logError("open database failed: " + std::string(db ? sqlite3_errmsg(db) : "unknown"));
-        if (db) {
-            sqlite3_close(db);
-            db = nullptr;
-        }
-        return false;
-    }
-
-    if (!execSQL("PRAGMA journal_mode=WAL;") ||
-        !execSQL("PRAGMA busy_timeout=3000;") ||
-        !execSQL("CREATE TABLE IF NOT EXISTS keys("
-                 "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                 "timestamp INTEGER,"
-                 "date TEXT,"
-                 "hour INTEGER,"
-                 "vk_code INTEGER,"
-                 "key_name TEXT);") ||
-        !execSQL("CREATE TABLE IF NOT EXISTS daily_key_stats("
-                 "date TEXT NOT NULL,"
-                 "vk_code INTEGER NOT NULL,"
-                 "key_name TEXT NOT NULL,"
-                 "count INTEGER NOT NULL DEFAULT 0,"
-                 "PRIMARY KEY(date, vk_code, key_name));") ||
-        !execSQL("CREATE TABLE IF NOT EXISTS daily_hour_stats("
-                 "date TEXT NOT NULL,"
-                 "hour INTEGER NOT NULL,"
-                 "count INTEGER NOT NULL DEFAULT 0,"
-                 "PRIMARY KEY(date, hour));") ||
-        !execSQL("CREATE TABLE IF NOT EXISTS keyrecord_meta("
-                 "name TEXT PRIMARY KEY,"
-                 "value TEXT NOT NULL);") ||
-        !execSQL("CREATE INDEX IF NOT EXISTS idx_keys_date ON keys(date);") ||
-        !execSQL("CREATE INDEX IF NOT EXISTS idx_keys_date_vk_name ON keys(date, vk_code, key_name);") ||
-        !execSQL("CREATE INDEX IF NOT EXISTS idx_keys_key_name_vk_code ON keys(key_name, vk_code);")) {
-        return false;
-    }
-
-    if (!backfillSummaryTables()) {
-        return false;
-    }
-
-    const char* insertSql =
-        "INSERT INTO keys(timestamp,date,hour,vk_code,key_name) VALUES(?,?,?,?,?)";
-    rc = sqlite3_prepare_v2(db, insertSql, -1, &insertStmt, nullptr);
-    if (rc != SQLITE_OK) {
-        logError("prepare insert SQL failed: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    const char* upsertDailyKeySql =
-        "INSERT INTO daily_key_stats(date,vk_code,key_name,count) VALUES(?,?,?,1) "
-        "ON CONFLICT(date,vk_code,key_name) DO UPDATE SET count = count + 1";
-    rc = sqlite3_prepare_v2(db, upsertDailyKeySql, -1, &upsertDailyKeyStmt, nullptr);
-    if (rc != SQLITE_OK) {
-        logError("prepare daily key summary SQL failed: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    const char* upsertDailyHourSql =
-        "INSERT INTO daily_hour_stats(date,hour,count) VALUES(?,?,1) "
-        "ON CONFLICT(date,hour) DO UPDATE SET count = count + 1";
-    rc = sqlite3_prepare_v2(db, upsertDailyHourSql, -1, &upsertDailyHourStmt, nullptr);
-    if (rc != SQLITE_OK) {
-        logError("prepare daily hour summary SQL failed: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    return true;
+bool queryScalarInt(const char* sql, int& outValue) {
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    const bool ok = (sqlite3_step(stmt) == SQLITE_ROW);
+    if (ok) outValue = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return ok;
 }
 
 void closeDB() {
-    if (upsertDailyHourStmt) {
-        int rc = sqlite3_finalize(upsertDailyHourStmt);
-        if (rc != SQLITE_OK) {
-            logError("finalize daily hour summary statement failed: " + std::string(sqlite3_errmsg(db)));
+    for (auto*& stmt : writeStmts) {
+        if (stmt) {
+            sqlite3_finalize(stmt);
+            stmt = nullptr;
         }
-        upsertDailyHourStmt = nullptr;
     }
-
-    if (upsertDailyKeyStmt) {
-        int rc = sqlite3_finalize(upsertDailyKeyStmt);
-        if (rc != SQLITE_OK) {
-            logError("finalize daily key summary statement failed: " + std::string(sqlite3_errmsg(db)));
-        }
-        upsertDailyKeyStmt = nullptr;
-    }
-
-    if (insertStmt) {
-        int rc = sqlite3_finalize(insertStmt);
-        if (rc != SQLITE_OK) {
-            logError("finalize insert statement failed: " + std::string(sqlite3_errmsg(db)));
-        }
-        insertStmt = nullptr;
-    }
-
     if (db) {
-        int rc = sqlite3_close(db);
-        if (rc != SQLITE_OK) {
-            logError("Failed to close database: " + std::string(sqlite3_errmsg(db)));
-        } else {
-            db = nullptr;
+        sqlite3_close(db);
+        db = nullptr;
+    }
+}
+
+bool initDB(const std::string& dbPath, std::string* errorMessage) {
+    auto failWith = [&](std::string msg) {
+        setWriterError(msg);
+        if (errorMessage) *errorMessage = std::move(msg);
+        return false;
+    };
+
+    std::string dirError;
+    if (!ensureParentDirectoryExists(dbPath, &dirError)) {
+        return failWith("Failed to prepare database directory: " + dirError);
+    }
+
+    if (sqlite3_open_v2(
+            dbPath.c_str(), &db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
+            nullptr) != SQLITE_OK) {
+        const std::string err = db ? sqlite3_errmsg(db) : "unknown error";
+        closeDB();
+        return failWith("Failed to open database: " + err);
+    }
+
+    if (!execSQL("PRAGMA busy_timeout = 3000;")) {
+        if (errorMessage) *errorMessage = lastWriterError;
+        return false;
+    }
+
+    int userVersion = -1;
+    int tableCount = -1;
+    if (!queryScalarInt("PRAGMA user_version;", userVersion) ||
+        !queryScalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';", tableCount)) {
+        return failWith("Failed to inspect database metadata: " + std::string(sqlite3_errmsg(db)));
+    }
+
+    if (userVersion == 0 && tableCount == 0) {
+        if (!execSQL("PRAGMA journal_mode = WAL;") ||
+            !execSQL("PRAGMA synchronous = NORMAL;") ||
+            !execSQL(
+                "BEGIN IMMEDIATE TRANSACTION;"
+                "CREATE TABLE events (id INTEGER PRIMARY KEY, day INTEGER NOT NULL, ts_ms INTEGER NOT NULL, vk INTEGER NOT NULL);"
+                "CREATE INDEX idx_events_day ON events(day);"
+                "CREATE TABLE daily_key (day INTEGER NOT NULL, vk INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, vk)) WITHOUT ROWID;"
+                "CREATE TABLE daily_hour (day INTEGER NOT NULL, hour INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, hour)) WITHOUT ROWID;"
+                "CREATE TABLE daily_minute (day INTEGER NOT NULL, minute INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, minute)) WITHOUT ROWID;"
+                "CREATE TABLE daily_combo (day INTEGER NOT NULL, mods INTEGER NOT NULL, vk INTEGER NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, mods, vk)) WITHOUT ROWID;"
+                "PRAGMA user_version = 2;"
+                "COMMIT;")) {
+            execSQL("ROLLBACK;");
+            if (errorMessage) *errorMessage = lastWriterError;
+            return false;
+        }
+    } else if (userVersion != 2) {
+        int hasLegacyKeys = 0;
+        queryScalarInt("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='keys';", hasLegacyKeys);
+        return failWith(hasLegacyKeys > 0
+            ? "Legacy v1 database detected; run scripts/migrate_v1_to_v2.py before starting KeyRecord"
+            : "Unsupported database schema version (expected user_version = 2)");
+    } else if (!execSQL("PRAGMA journal_mode = WAL;") || !execSQL("PRAGMA synchronous = NORMAL;")) {
+        if (errorMessage) *errorMessage = lastWriterError;
+        return false;
+    }
+
+    constexpr std::array<const char*, 5> kSqls{
+        "INSERT INTO events(day, ts_ms, vk) VALUES(?, ?, ?)",
+        "INSERT INTO daily_key(day, vk, count) VALUES(?, ?, ?) ON CONFLICT(day, vk) DO UPDATE SET count = count + excluded.count",
+        "INSERT INTO daily_hour(day, hour, count) VALUES(?, ?, ?) ON CONFLICT(day, hour) DO UPDATE SET count = count + excluded.count",
+        "INSERT INTO daily_minute(day, minute, count) VALUES(?, ?, ?) ON CONFLICT(day, minute) DO UPDATE SET count = count + excluded.count",
+        "INSERT INTO daily_combo(day, mods, vk, count) VALUES(?, ?, ?, ?) ON CONFLICT(day, mods, vk) DO UPDATE SET count = count + excluded.count",
+    };
+    for (std::size_t i = 0; i < kSqls.size(); ++i) {
+        if (sqlite3_prepare_v2(db, kSqls[i], -1, &writeStmts[i], nullptr) != SQLITE_OK) {
+            return failWith("Failed to prepare v2 writer statement: " + std::string(sqlite3_errmsg(db)));
         }
     }
-}
-
-bool bindText(sqlite3_stmt* stmt, int index, const std::string& value) {
-    int rc = sqlite3_bind_text(stmt, index, value.c_str(), -1, SQLITE_TRANSIENT);
-    if (rc != SQLITE_OK) {
-        logError("Failed to bind text parameter: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
     return true;
 }
 
-bool backfillSummaryTables() {
-    sqlite3_stmt* markerStatement = nullptr;
-    const char* markerSql =
-        "SELECT 1 FROM keyrecord_meta WHERE name = 'summary_backfill_v1' LIMIT 1";
-    if (sqlite3_prepare_v2(db, markerSql, -1, &markerStatement, nullptr) != SQLITE_OK) {
-        logError("prepare summary backfill marker query failed: " + std::string(sqlite3_errmsg(db)));
-        return false;
+void mergePackedCounts(std::vector<std::pair<std::uint64_t, std::int64_t>>& items) {
+    if (items.empty()) return;
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::size_t out = 0;
+    for (std::size_t i = 1; i < items.size(); ++i) {
+        if (items[out].first == items[i].first) {
+            items[out].second += items[i].second;
+        } else {
+            items[++out] = items[i];
+        }
     }
-    const int markerResult = sqlite3_step(markerStatement);
-    sqlite3_finalize(markerStatement);
-    if (markerResult == SQLITE_ROW) {
+    items.resize(out + 1);
+}
+
+bool stepAndReset(sqlite3_stmt* stmt) {
+    const int rc = sqlite3_step(stmt);
+    sqlite3_reset(stmt);
+    return rc == SQLITE_DONE;
+}
+
+bool writePreparedBatch(const std::vector<PreparedEvent>& events) {
+    if (events.empty()) return true;
+
+    std::vector<std::pair<std::uint64_t, std::int64_t>> keys, hours, mins, combos;
+    keys.reserve(events.size());
+    hours.reserve(events.size());
+    mins.reserve(events.size());
+
+    for (const auto& ev : events) {
+        const auto d = static_cast<std::uint64_t>(static_cast<std::uint32_t>(ev.day));
+        keys.emplace_back((d << 16) | ev.vk, 1);
+        hours.emplace_back((d << 16) | static_cast<std::uint32_t>(ev.hour), 1);
+        mins.emplace_back((d << 16) | static_cast<std::uint32_t>(ev.minute), 1);
+        if (ev.comboMods != 0) {
+            combos.emplace_back((d << 16) | (static_cast<std::uint64_t>(ev.comboMods) << 8) | ev.vk, 1);
+        }
+    }
+    mergePackedCounts(keys);
+    mergePackedCounts(hours);
+    mergePackedCounts(mins);
+    mergePackedCounts(combos);
+
+    if (!execSQL("BEGIN IMMEDIATE TRANSACTION;")) return false;
+    auto rollback = [&]() {
+        setWriterError("Database batch write failed: " + std::string(sqlite3_errmsg(db)));
+        execSQL("ROLLBACK;");
+        return false;
+    };
+
+    for (const auto& ev : events) {
+        sqlite3_reset(writeStmts[0]);
+        if (sqlite3_bind_int(writeStmts[0], 1, ev.day) != SQLITE_OK ||
+            sqlite3_bind_int64(writeStmts[0], 2, ev.tsMs) != SQLITE_OK ||
+            sqlite3_bind_int(writeStmts[0], 3, ev.vk) != SQLITE_OK ||
+            !stepAndReset(writeStmts[0])) {
+            return rollback();
+        }
+    }
+
+    auto upsert2Key = [&](sqlite3_stmt* stmt, const auto& vec) {
+        for (const auto& [packed, delta] : vec) {
+            sqlite3_reset(stmt);
+            if (sqlite3_bind_int(stmt, 1, static_cast<int>(packed >> 16)) != SQLITE_OK ||
+                sqlite3_bind_int(stmt, 2, static_cast<int>(packed & 0xFFFFU)) != SQLITE_OK ||
+                sqlite3_bind_int64(stmt, 3, delta) != SQLITE_OK ||
+                !stepAndReset(stmt)) {
+                return false;
+            }
+        }
         return true;
-    }
-    if (markerResult != SQLITE_DONE) {
-        logError("query summary backfill marker failed: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
+    };
 
-    // 首次升级时只补齐缺失汇总行，完成后写入版本标记，避免每次启动全表聚合。
-    return execSQL("INSERT OR IGNORE INTO daily_key_stats(date,vk_code,key_name,count) "
-                   "SELECT date,vk_code,key_name,COUNT(*) FROM keys "
-                   "WHERE date IS NOT NULL AND vk_code IS NOT NULL AND key_name IS NOT NULL "
-                   "GROUP BY date,vk_code,key_name;") &&
-           execSQL("INSERT OR IGNORE INTO daily_hour_stats(date,hour,count) "
-                   "SELECT date,hour,COUNT(*) FROM keys "
-                   "WHERE date IS NOT NULL AND hour IS NOT NULL "
-                   "GROUP BY date,hour;") &&
-           execSQL("INSERT INTO keyrecord_meta(name,value) VALUES('summary_backfill_v1','complete') "
-                   "ON CONFLICT(name) DO UPDATE SET value = excluded.value;");
-}
-
-bool resetStatement(sqlite3_stmt* stmt, const char* label) {
-    int rc = sqlite3_reset(stmt);
-    if (rc != SQLITE_OK) {
-        logError("Failed to reset " + std::string(label) + " statement: " + std::string(sqlite3_errmsg(db)));
-        return false;
+    if (!upsert2Key(writeStmts[1], keys) ||
+        !upsert2Key(writeStmts[2], hours) ||
+        !upsert2Key(writeStmts[3], mins)) {
+        return rollback();
     }
 
-    rc = sqlite3_clear_bindings(stmt);
-    if (rc != SQLITE_OK) {
-        logError("Failed to clear " + std::string(label) + " bindings: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    return true;
-}
-
-bool updateSummaries(const char* date, int hour, keyrecord::KeyCode vkCode, const std::string& keyName) {
-    if (!resetStatement(upsertDailyKeyStmt, "daily key summary")) {
-        return false;
-    }
-    if (!bindText(upsertDailyKeyStmt, 1, date) ||
-        sqlite3_bind_int(upsertDailyKeyStmt, 2, static_cast<int>(vkCode)) != SQLITE_OK ||
-        !bindText(upsertDailyKeyStmt, 3, keyName)) {
-        logError("Failed to bind daily key summary parameters: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-    int rc = sqlite3_step(upsertDailyKeyStmt);
-    if (rc != SQLITE_DONE) {
-        logError("Failed to update daily key summary: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    if (!resetStatement(upsertDailyHourStmt, "daily hour summary")) {
-        return false;
-    }
-    if (!bindText(upsertDailyHourStmt, 1, date) ||
-        sqlite3_bind_int(upsertDailyHourStmt, 2, hour) != SQLITE_OK) {
-        logError("Failed to bind daily hour summary parameters: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-    rc = sqlite3_step(upsertDailyHourStmt);
-    if (rc != SQLITE_DONE) {
-        logError("Failed to update daily hour summary: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    return true;
-}
-
-bool insertEvent(const KeyEvent& event) {
-    auto epoch = event.eventTime.time_since_epoch();
-    auto ts = std::chrono::duration_cast<std::chrono::seconds>(epoch).count();
-    auto t = std::chrono::system_clock::to_time_t(event.eventTime);
-    std::tm local = {};
-    if (!keyrecord::localTime(local, t)) {
-        logError("Failed to convert event time to local time");
-        return false;
-    }
-
-    char date[32];
-    std::snprintf(date, sizeof(date), "%04d-%02d-%02d", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
-    std::string keyName = keyrecord::getKeyName(event.vkCode);
-
-    int rc = sqlite3_reset(insertStmt);
-    if (rc != SQLITE_OK) {
-        logError("Failed to reset insert statement: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    rc = sqlite3_clear_bindings(insertStmt);
-    if (rc != SQLITE_OK) {
-        logError("Failed to clear insert bindings: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    if (sqlite3_bind_int64(insertStmt, 1, static_cast<sqlite3_int64>(ts)) != SQLITE_OK ||
-        sqlite3_bind_int(insertStmt, 3, local.tm_hour) != SQLITE_OK ||
-        sqlite3_bind_int(insertStmt, 4, static_cast<int>(event.vkCode)) != SQLITE_OK) {
-        logError("Failed to bind numeric parameter: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    if (!bindText(insertStmt, 2, date) ||
-        !bindText(insertStmt, 5, keyName)) {
-        return false;
-    }
-
-    rc = sqlite3_step(insertStmt);
-    if (rc != SQLITE_DONE) {
-        logError("Failed to insert key record: " + std::string(sqlite3_errmsg(db)));
-        return false;
-    }
-
-    return updateSummaries(date, local.tm_hour, event.vkCode, keyName);
-}
-
-bool writeBatch(const std::vector<KeyEvent>& batch) {
-    if (batch.empty()) {
-        return true;
-    }
-
-    // 批量写入使用短事务，避免每个按键都触发一次事务提交。
-    if (!execSQL("BEGIN IMMEDIATE TRANSACTION;")) {
-        return false;
-    }
-
-    for (const auto& event : batch) {
-        if (!insertEvent(event)) {
-            execSQL("ROLLBACK;");
-            return false;
+    for (const auto& [packed, delta] : combos) {
+        sqlite3_reset(writeStmts[4]);
+        if (sqlite3_bind_int(writeStmts[4], 1, static_cast<int>(packed >> 16)) != SQLITE_OK ||
+            sqlite3_bind_int(writeStmts[4], 2, static_cast<int>((packed >> 8) & 0xFFU)) != SQLITE_OK ||
+            sqlite3_bind_int(writeStmts[4], 3, static_cast<int>(packed & 0xFFU)) != SQLITE_OK ||
+            sqlite3_bind_int64(writeStmts[4], 4, delta) != SQLITE_OK ||
+            !stepAndReset(writeStmts[4])) {
+            return rollback();
         }
     }
 
@@ -335,73 +359,103 @@ bool writeBatch(const std::vector<KeyEvent>& batch) {
         execSQL("ROLLBACK;");
         return false;
     }
-
+    globalWriteEpoch.fetch_add(1, std::memory_order_release);
     return true;
 }
 
-bool writeBatchWithRetry(const std::vector<KeyEvent>& batch) {
+bool writeBatchWithRetry(const std::vector<PreparedEvent>& events) {
     for (int attempt = 1; attempt <= MAX_WRITE_ATTEMPTS; ++attempt) {
-        if (writeBatch(batch)) {
-            return true;
-        }
-
-        const int errorCode = db ? sqlite3_extended_errcode(db) : SQLITE_ERROR;
-        if ((errorCode & 0xFF) != SQLITE_BUSY && (errorCode & 0xFF) != SQLITE_LOCKED) {
-            return false;
-        }
-        if (attempt < MAX_WRITE_ATTEMPTS) {
-            std::this_thread::sleep_for(WRITE_RETRY_DELAY * attempt);
-        }
+        if (writePreparedBatch(events)) return true;
+        const int code = db ? (sqlite3_extended_errcode(db) & 0xFF) : SQLITE_ERROR;
+        if (code != SQLITE_BUSY && code != SQLITE_LOCKED) return false;
+        if (attempt < MAX_WRITE_ATTEMPTS) std::this_thread::sleep_for(WRITE_RETRY_DELAY * attempt);
     }
     return false;
 }
 
-void writerLoop() {
-    while (true) {
-        std::vector<KeyEvent> batch;
+std::size_t ringAvailable() noexcept {
+    return static_cast<std::size_t>(
+        ringTail.load(std::memory_order_acquire) - ringHead.load(std::memory_order_relaxed));
+}
 
-        {
-            std::unique_lock<std::mutex> lock(queueMutex);
-            queueCv.wait(lock, [] {
-                return writerStopRequested || !keyQueue.empty();
-            });
+void writerLoop(std::string activeDbPath) {
+    std::time_t cachedSec = -1;
+    int cachedDay = 0, cachedHour = 0, cachedMin = 0;
 
-            if (keyQueue.empty() && writerStopRequested) {
-                break;
-            }
-
-            // 最多等待 1 秒聚合批次；达到 100 条则立即写入，控制异常退出时的数据窗口。
-            auto deadline = std::chrono::steady_clock::now() + FLUSH_INTERVAL;
-            while (!writerStopRequested && keyQueue.size() < BATCH_SIZE) {
-                if (queueCv.wait_until(lock, deadline) == std::cv_status::timeout) {
-                    break;
+    auto drainRing = [&](std::vector<PreparedEvent>& batch, std::size_t maxRaw) {
+        const auto head = ringHead.load(std::memory_order_relaxed);
+        const auto tail = ringTail.load(std::memory_order_acquire);
+        const std::size_t count = std::min(static_cast<std::size_t>(tail - head), maxRaw);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (const auto rec = stateMachine.transition(ringBuffer[(head + i) & RING_MASK])) {
+                const auto sec = static_cast<std::time_t>(
+                    rec->timestampMs >= 0 ? (rec->timestampMs / 1000) : ((rec->timestampMs - 999) / 1000));
+                if (sec != cachedSec) {
+                    std::tm local = {};
+                    if (!localTime(local, sec)) continue;
+                    cachedSec = sec;
+                    cachedDay = (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
+                    cachedHour = local.tm_hour;
+                    cachedMin = local.tm_hour * 60 + local.tm_min;
                 }
-            }
-
-            size_t count = writerStopRequested ? keyQueue.size() : std::min(keyQueue.size(), BATCH_SIZE);
-            batch.reserve(count);
-            for (size_t i = 0; i < count; ++i) {
-                batch.push_back(keyQueue.front());
-                keyQueue.pop_front();
+                batch.push_back({rec->timestampMs, cachedDay, cachedHour, cachedMin, rec->vk, rec->comboMods});
             }
         }
+        if (count > 0) ringHead.store(head + count, std::memory_order_release);
+    };
 
+    auto failWriter = [&](std::vector<PreparedEvent>&& failedBatch) {
+        acceptingEvents.store(false, std::memory_order_release);
+        drainRing(failedBatch, RING_CAPACITY);
+        preservedBatch = std::move(failedBatch);
+        preservedBatchDbPath = activeDbPath;
+        currentWriterState.store(WriterState::Failed, std::memory_order_release);
+        stopRequested.store(true, std::memory_order_release);
+        debugLog("KeyRecord: Writer entered failed state; capture must stop\n");
+        if (writerFailureCallback) writerFailureCallback();
+    };
+
+    std::vector<PreparedEvent> batch;
+    batch.reserve(MAX_BATCH_DRAIN);
+
+    if (!preservedBatch.empty() && preservedBatchDbPath == activeDbPath) {
+        batch.swap(preservedBatch);
+        preservedBatchDbPath.clear();
         if (!writeBatchWithRetry(batch)) {
-            keyrecord::WriterFailureCallback failureCallback;
-            {
-                std::lock_guard<std::mutex> lock(queueMutex);
-                // 保留未写入批次，允许同一进程修复数据库问题后重新启动 writer 重试。
-                for (auto it = batch.rbegin(); it != batch.rend(); ++it) {
-                    keyQueue.push_front(*it);
-                }
-                writerState = keyrecord::WriterState::Failed;
-                writerStopRequested = true;
-                failureCallback = writerFailureCallback;
+            failWriter(std::move(batch));
+            return;
+        }
+        batch.clear();
+    }
+
+    while (true) {
+        if (ringAvailable() == 0) {
+            if (stopRequested.load(std::memory_order_acquire)) break;
+            waitMode.store(kWaitAny, std::memory_order_seq_cst);
+            if (!stopRequested.load(std::memory_order_seq_cst) && ringAvailable() == 0) {
+                wakeSemaphore.acquire();
+            } else {
+                waitMode.store(kWaitNone, std::memory_order_relaxed);
             }
-            logError("Writer entered failed state; capture must stop");
-            if (failureCallback) {
-                failureCallback();
+            continue;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + FLUSH_INTERVAL;
+        while (!stopRequested.load(std::memory_order_acquire) && ringAvailable() < BATCH_TRIGGER_SIZE) {
+            waitMode.store(kWaitBatch, std::memory_order_seq_cst);
+            if (stopRequested.load(std::memory_order_seq_cst) || ringAvailable() >= BATCH_TRIGGER_SIZE) {
+                waitMode.store(kWaitNone, std::memory_order_relaxed);
+                break;
             }
+            const bool woken = wakeSemaphore.try_acquire_until(deadline);
+            waitMode.store(kWaitNone, std::memory_order_relaxed);
+            if (!woken && std::chrono::steady_clock::now() >= deadline) break;
+        }
+
+        batch.clear();
+        drainRing(batch, stopRequested.load(std::memory_order_acquire) ? RING_CAPACITY : MAX_BATCH_DRAIN);
+        if (!batch.empty() && !writeBatchWithRetry(batch)) {
+            failWriter(std::move(batch));
             break;
         }
     }
@@ -409,76 +463,115 @@ void writerLoop() {
 
 } // namespace
 
-namespace keyrecord {
-
-bool startWriter(const std::string& dbPath, WriterFailureCallback failureCallback) {
-    std::lock_guard<std::mutex> lock(queueMutex);
+bool startWriter(const std::string& dbPath, WriterFailureCallback failureCallback, std::string* errorMessage) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    if (errorMessage) errorMessage->clear();
     if (writerThread.joinable()) {
-        return writerState == WriterState::Running;
+        return currentWriterState.load(std::memory_order_acquire) == WriterState::Running;
     }
 
-    writerStopRequested = false;
+    lastWriterError.clear();
+    if (preservedBatchDbPath != dbPath) {
+        preservedBatch.clear();
+        preservedBatchDbPath.clear();
+    }
+    ringHead.store(0, std::memory_order_relaxed);
+    ringTail.store(0, std::memory_order_relaxed);
+    while (wakeSemaphore.try_acquire()) {}
+    waitMode.store(kWaitNone, std::memory_order_relaxed);
+    stopRequested.store(false, std::memory_order_relaxed);
+    stateMachine.reset();
     writerFailureCallback = std::move(failureCallback);
-    if (!initDB(dbPath)) {
+
+    if (!initDB(dbPath, errorMessage)) {
         closeDB();
         writerFailureCallback = {};
-        if (writerState != WriterState::Failed) {
-            writerState = WriterState::Stopped;
+        if (currentWriterState.load(std::memory_order_relaxed) != WriterState::Failed) {
+            currentWriterState.store(WriterState::Stopped, std::memory_order_release);
         }
         return false;
     }
 
-    // queueMutex 仍由当前线程持有，新线程在进入循环前无法观察到中间状态。
-    writerState = WriterState::Running;
+    currentWriterState.store(WriterState::Running, std::memory_order_release);
+    acceptingEvents.store(true, std::memory_order_release);
     try {
-        writerThread = std::thread(writerLoop);
+        writerThread = std::thread(writerLoop, dbPath);
     } catch (const std::exception& ex) {
-        logError("Failed to start writer thread: " + std::string(ex.what()));
-        writerState = WriterState::Stopped;
+        acceptingEvents.store(false, std::memory_order_release);
+        currentWriterState.store(WriterState::Stopped, std::memory_order_release);
+        setWriterError("Failed to start writer thread: " + std::string(ex.what()));
+        if (errorMessage) *errorMessage = lastWriterError;
         writerFailureCallback = {};
         closeDB();
         return false;
     }
-
     return true;
 }
 
-bool enqueueKeyEvent(KeyCode vkCode, std::chrono::system_clock::time_point eventTime) {
-    {
-        std::lock_guard<std::mutex> lock(queueMutex);
-        if (writerState != WriterState::Running || writerStopRequested) {
-            logError("Writer is not running; rejecting key event");
-            return false;
+bool enqueueRawKeyEvent(const RawKeyEvent& event) noexcept {
+    if (!acceptingEvents.load(std::memory_order_acquire)) return false;
+
+    const auto tail = ringTail.load(std::memory_order_relaxed);
+    const auto head = ringHead.load(std::memory_order_acquire);
+    if (tail - head >= RING_CAPACITY) {
+        if (waitMode.exchange(kWaitNone, std::memory_order_acq_rel) != kWaitNone) {
+            wakeSemaphore.release();
         }
-        keyQueue.push_back({vkCode, eventTime});
+        return true;
     }
-    queueCv.notify_one();
+
+    ringBuffer[tail & RING_MASK] = event;
+    const auto nextTail = tail + 1;
+    ringTail.store(nextTail, std::memory_order_release);
+
+    const auto queued = static_cast<std::size_t>(nextTail - head);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    int mode = waitMode.load(std::memory_order_relaxed);
+    if (mode == kWaitAny || (mode == kWaitBatch && queued >= BATCH_TRIGGER_SIZE)) {
+        if (waitMode.compare_exchange_strong(mode, kWaitNone, std::memory_order_acq_rel)) {
+            wakeSemaphore.release();
+        }
+    }
     return true;
+}
+
+bool enqueueKeyEvent(
+    KeyCode vkCode,
+    std::chrono::system_clock::time_point eventTime,
+    bool isDown,
+    bool osModsAuthoritative,
+    std::uint8_t osModsSnapshot) noexcept {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(eventTime.time_since_epoch()).count();
+    return enqueueRawKeyEvent(RawKeyEvent{ms, vkCode, isDown, osModsAuthoritative, osModsSnapshot});
 }
 
 void stopWriter() {
-    {
-        std::lock_guard<std::mutex> lock(queueMutex);
-        writerStopRequested = true;
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    acceptingEvents.store(false, std::memory_order_release);
+    stopRequested.store(true, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (waitMode.exchange(kWaitNone, std::memory_order_acq_rel) != kWaitNone) {
+        wakeSemaphore.release();
     }
-    queueCv.notify_one();
-
-    if (writerThread.joinable()) {
-        writerThread.join();
-    }
-
+    if (writerThread.joinable()) writerThread.join();
     closeDB();
-
-    std::lock_guard<std::mutex> lock(queueMutex);
-    if (writerState == WriterState::Running) {
-        writerState = WriterState::Stopped;
+    if (currentWriterState.load(std::memory_order_acquire) == WriterState::Running) {
+        currentWriterState.store(WriterState::Stopped, std::memory_order_release);
     }
     writerFailureCallback = {};
 }
 
-WriterState getWriterState() {
-    std::lock_guard<std::mutex> lock(queueMutex);
-    return writerState;
+WriterState getWriterState() noexcept {
+    return currentWriterState.load(std::memory_order_acquire);
+}
+
+std::string getLastWriterError() {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    return lastWriterError;
+}
+
+std::uint64_t getWriteEpoch() noexcept {
+    return globalWriteEpoch.load(std::memory_order_acquire);
 }
 
 } // namespace keyrecord
