@@ -431,7 +431,13 @@ bool testQueryPlansAnd100xBenchmark(const std::filesystem::path& tempDir) {
 
     // 实测性能基准（v2 每次附加递增 _bench 参数绕过内存 LRU 缓存，实测真实 SQLite v2 查询引擎延迟！）
     sqlite3* v1Ro = nullptr;
-    sqlite3_open_v2(v1Utf8.c_str(), &v1Ro, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+    if (!expect(
+            sqlite3_open_v2(v1Utf8.c_str(), &v1Ro, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK &&
+                execSql(v1Ro, "PRAGMA query_only = ON;"),
+            "Failed to open benchmark v1 database for read-only queries")) {
+        if (v1Ro) sqlite3_close(v1Ro);
+        return false;
+    }
 
     // 预热页缓存
     legacyQueryCombos(v1Ro, "2026-01-01", "2026-05-30", 8);
