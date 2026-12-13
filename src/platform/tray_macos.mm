@@ -7,11 +7,13 @@
 namespace {
 
 keyrecord::TrayExitCallback exitCallback;
+keyrecord::TrayOpenVisualizationCallback openVisualizationCallback;
 NSStatusItem* statusItem = nil;
 
 } // namespace
 
 @interface KeyRecordTrayTarget : NSObject
+- (void)openVisualizationSelected:(id)sender;
 - (void)exitSelected:(id)sender;
 @end
 
@@ -22,6 +24,13 @@ KeyRecordTrayTarget* trayTarget = nil;
 } // namespace
 
 @implementation KeyRecordTrayTarget
+- (void)openVisualizationSelected:(id)sender {
+    (void)sender;
+    if (openVisualizationCallback) {
+        openVisualizationCallback();
+    }
+}
+
 - (void)exitSelected:(id)sender {
     (void)sender;
     if (exitCallback) {
@@ -32,12 +41,15 @@ KeyRecordTrayTarget* trayTarget = nil;
 
 namespace keyrecord {
 
-bool initializeTray(TrayExitCallback callback, TrayOpenVisualizationCallback) {
+bool initializeTray(
+    TrayExitCallback exitCallbackValue,
+    TrayOpenVisualizationCallback openVisualizationCallbackValue) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
-        exitCallback = std::move(callback);
+        exitCallback = std::move(exitCallbackValue);
+        openVisualizationCallback = std::move(openVisualizationCallbackValue);
         trayTarget = [[KeyRecordTrayTarget alloc] init];
         statusItem = [[NSStatusBar systemStatusBar]
             statusItemWithLength:NSSquareStatusItemLength];
@@ -58,6 +70,14 @@ bool initializeTray(TrayExitCallback callback, TrayOpenVisualizationCallback) {
         }
 
         NSMenu* menu = [[NSMenu alloc] initWithTitle:@"KeyRecord"];
+        NSMenuItem* openItem = [[NSMenuItem alloc]
+            initWithTitle:@"Open visualization"
+            action:@selector(openVisualizationSelected:)
+            keyEquivalent:@""];
+        openItem.target = trayTarget;
+        [menu addItem:openItem];
+        [menu addItem:[NSMenuItem separatorItem]];
+
         NSMenuItem* exitItem = [[NSMenuItem alloc]
             initWithTitle:@"Exit"
             action:@selector(exitSelected:)
@@ -76,6 +96,7 @@ void shutdownTray() {
         }
         statusItem = nil;
         trayTarget = nil;
+        openVisualizationCallback = {};
         exitCallback = {};
     }
 }

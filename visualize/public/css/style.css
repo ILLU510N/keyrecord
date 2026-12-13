@@ -421,12 +421,13 @@ button:disabled { opacity: .48; cursor: not-allowed; transform: none !important;
 .date-field input:focus, .compare-range input:focus { border-color: var(--accent); outline: 3px solid color-mix(in srgb, var(--accent) 15%, transparent); }
 .date-separator { align-self: center; margin-top: 16px; color: var(--weak); }
 .status-row { margin: 9px 0 0; }
-.date-brush { min-height: 182px; margin-top: 4px; }
+.date-brush { min-height: 182px; margin-top: 4px; user-select: none; touch-action: none; }
 .date-brush svg { display: block; width: 100%; overflow: visible; }
-.date-brush .trend-grid line { stroke: var(--border); stroke-dasharray: 3 4; }.date-brush .trend-grid path { display: none; }
-.date-brush .trend-bar { fill: color-mix(in srgb, var(--accent) 83%, #fff); cursor: pointer; transition: fill .15s ease; }.date-brush .trend-bar:hover { fill: var(--accent-strong); }
+.date-brush .trend-grid line { stroke: var(--border); stroke-dasharray: 3 4; }.date-brush .trend-grid path { display: none; }.date-brush .trend-grid text { fill: var(--muted); font-size: 10px; }
+.date-brush .trend-bar { fill: color-mix(in srgb, var(--accent) 83%, #fff); cursor: pointer; transition: fill .15s ease; }.date-brush .trend-bar.is-hovered, .date-brush .trend-bar:hover { fill: var(--accent-strong); }
 .date-brush .axis text { fill: var(--muted); font-size: 10px; }.date-brush .axis path, .date-brush .axis line { stroke: var(--border); }
-.date-brush .selection { fill: color-mix(in srgb, var(--accent) 18%, transparent); stroke: var(--accent); }.date-brush .handle { fill: var(--accent); }
+.date-brush .overlay { fill: transparent; cursor: crosshair; }
+.date-brush .selection { fill: color-mix(in srgb, var(--accent) 18%, transparent); stroke: var(--accent); cursor: crosshair; }.date-brush .handle { fill: var(--accent); cursor: ew-resize; }
 .trend-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 7px; }.trend-footer span { padding: 5px 10px; border: 1px solid var(--border); border-radius: 7px; color: var(--muted); background: var(--panel-soft); font-size: 10px; }.trend-footer strong { margin-left: 5px; color: var(--text); font-size: 12px; }
 
 .segmented-control { display: flex; padding: 2px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft); }
@@ -466,6 +467,7 @@ button:disabled { opacity: .48; cursor: not-allowed; transform: none !important;
 .compare-controls { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin: 14px 0; }.compare-range { display: flex; align-items: center; gap: 6px; }.compare-label { color: var(--accent-strong); font-size: 10px; font-weight: 700; }.compare-range input { height: 36px; min-width: 128px; }.table-scroll { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }.diff-up { color: var(--green); font-weight: 700; }.diff-down { color: var(--red); font-weight: 700; }
 
 .calendar-legend { display: flex; align-items: center; gap: 5px; color: var(--weak); font-size: 9px; }.calendar-legend i { width: 14px; height: 8px; border-radius: 2px; }.calendar-legend i:nth-of-type(1) { background: #edf1f4; }.calendar-legend i:nth-of-type(2) { background: #bce8b6; }.calendar-legend i:nth-of-type(3) { background: #73cf76; }.calendar-legend i:nth-of-type(4) { background: #36a952; }.calendar-legend i:nth-of-type(5) { background: #167b38; }
+body[data-theme="dark"] .calendar-legend i:nth-of-type(1) { background: #202838; }body[data-theme="dark"] .calendar-legend i:nth-of-type(2) { background: #1f4d36; }body[data-theme="dark"] .calendar-legend i:nth-of-type(3) { background: #267848; }body[data-theme="dark"] .calendar-legend i:nth-of-type(4) { background: #33a65c; }body[data-theme="dark"] .calendar-legend i:nth-of-type(5) { background: #48d378; }
 #calendar-heatmap { min-height: 170px; padding: 6px 0 2px; overflow-x: auto; }.day { cursor: pointer; transition: stroke .15s ease, transform .15s ease; }.day:hover { stroke: var(--text); stroke-width: 2px; }.day-label { fill: var(--muted); font-size: 10px; }.month-label { fill: var(--text); font-size: 11px; font-weight: 600; }
 .tooltip { position: absolute; z-index: 2000; padding: 8px 10px; border: 1px solid rgba(255,255,255,.1); border-radius: 7px; color: #fff; background: rgba(20, 27, 43, .93); box-shadow: 0 8px 22px rgba(0,0,0,.2); font-size: 10px; line-height: 1.55; pointer-events: none; white-space: nowrap; }
 footer { padding: 12px 0 4px; color: var(--weak); font-size: 9px; text-align: center; }

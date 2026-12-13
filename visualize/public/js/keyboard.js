@@ -14,7 +14,7 @@ const KeyboardHeatmap = {
   currentRange: { start: null, end: null },
   numpadGap: 30,
   layout: [
-    // 坐标需与 src/keyboard_layout.cpp 保持一致。
+    // 坐标需与 src/key_metadata.h 保持一致。
     { code: 27, label: 'Esc', x: 50, y: 20, width: 50, height: 50 },
     { code: 112, label: 'F1', x: 135, y: 20, width: 50, height: 50 },
     { code: 113, label: 'F2', x: 195, y: 20, width: 50, height: 50 },

@@ -83,10 +83,12 @@ std::string_view contentTypeForPath(std::string_view path) {
 
 bool embeddedResourceIndexIsSorted() {
     const auto resources = generatedEmbeddedResources();
-    return std::is_sorted(resources.begin(), resources.end(), [](const EmbeddedResourceEntry& left,
-                                                                 const EmbeddedResourceEntry& right) {
-        return left.path < right.path;
-    });
+    return std::is_sorted(
+        resources.begin(),
+        resources.end(),
+        [](const EmbeddedResourceEntry& left, const EmbeddedResourceEntry& right) {
+            return left.path < right.path;
+        });
 }
 
 std::optional<EmbeddedResource> findEmbeddedResource(std::string_view requestPath) {
@@ -96,12 +98,13 @@ std::optional<EmbeddedResource> findEmbeddedResource(std::string_view requestPat
     }
 
     const auto resources = generatedEmbeddedResources();
-    const auto it = std::lower_bound(resources.begin(),
-                                     resources.end(),
-                                     std::string_view(normalizedPath),
-                                     [](const EmbeddedResourceEntry& entry, std::string_view path) {
-                                         return entry.path < path;
-                                     });
+    const auto it = std::lower_bound(
+        resources.begin(),
+        resources.end(),
+        std::string_view(normalizedPath),
+        [](const EmbeddedResourceEntry& entry, std::string_view path) {
+            return entry.path < path;
+        });
 
     if (it == resources.end() || it->path != normalizedPath) {
         return std::nullopt;
@@ -110,6 +113,7 @@ std::optional<EmbeddedResource> findEmbeddedResource(std::string_view requestPat
     return EmbeddedResource{
         it->path,
         contentTypeForPath(it->path),
+        it->etag,
         std::span<const unsigned char>(it->data, it->size),
     };
 }

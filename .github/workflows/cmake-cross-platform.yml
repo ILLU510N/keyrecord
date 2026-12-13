@@ -117,11 +117,11 @@ jobs:
         contents="$(cmake -E tar tf "$pkg" | sed 's#^\./##')"
         echo "$contents"
 
-        required=("config.example.ini")
+        required=("config.example.ini" "migrate_v1_to_v2.py")
         if [ "${{ runner.os }}" = "Windows" ]; then
-          required+=("keyrecord.exe" "keyrecord_server.exe" "sqlite3.dll")
+          required+=("keyrecord.exe" "sqlite3.dll")
         else
-          required+=("keyrecord" "keyrecord_server")
+          required+=("keyrecord")
         fi
         if [ "${{ runner.os }}" = "Linux" ]; then
           required+=("keyrecord.service")
@@ -130,6 +130,13 @@ jobs:
         for file in "${required[@]}"; do
           if ! grep -Fxq "$file" <<< "$contents"; then
             echo "Release package is missing required file: $file"
+            exit 1
+          fi
+        done
+
+        for forbidden in "keyrecord_server" "keyrecord_server.exe"; do
+          if grep -Fxq "$forbidden" <<< "$contents"; then
+            echo "Release package must not contain legacy binary: $forbidden"
             exit 1
           fi
         done
