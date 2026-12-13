@@ -410,18 +410,37 @@ bool validateApiRequest(const ParsedTarget& parsed, ValidatedApiRequest& outReq,
     return false;
 }
 
-bool queryScalarIntRo(sqlite3* db, const char* sql, int& outVal) {
+bool queryScalarIntRo(sqlite3* db, const char* sql, int& outVal, std::string* errOut = nullptr) {
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
-    const bool ok = (sqlite3_step(stmt) == SQLITE_ROW);
-    if (ok) outVal = sqlite3_column_int(stmt, 0);
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        if (errOut) *errOut = sqlite3_errmsg(db);
+        return false;
+    }
+    const int rc = sqlite3_step(stmt);
+    const bool ok = (rc == SQLITE_ROW);
+    if (ok) {
+        outVal = sqlite3_column_int(stmt, 0);
+    } else if (errOut) {
+        *errOut = sqlite3_errmsg(db);
+    }
     sqlite3_finalize(stmt);
     return ok;
 }
 
 bool openReadOnlyHandle(const std::string& dbPath, sqlite3*& outDb, std::string* errorMessage) {
     outDb = nullptr;
-    if (sqlite3_open_v2(dbPath.c_str(), &outDb, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr) != SQLITE_OK) {
+    // Prefer READWRITE (without CREATE) + query_only = ON so SQLite can initialize WAL -shm
+    // cleanly on macOS when no writer holds the database open; fall back to READONLY for
+    // read-only files/directories.
+    int openRc = sqlite3_open_v2(dbPath.c_str(), &outDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, nullptr);
+    if (openRc != SQLITE_OK) {
+        if (outDb) {
+            sqlite3_close(outDb);
+            outDb = nullptr;
+        }
+        openRc = sqlite3_open_v2(dbPath.c_str(), &outDb, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
+    }
+    if (openRc != SQLITE_OK) {
         if (errorMessage) *errorMessage = outDb ? sqlite3_errmsg(outDb) : "unknown sqlite open error";
         if (outDb) {
             sqlite3_close(outDb);
@@ -430,7 +449,7 @@ bool openReadOnlyHandle(const std::string& dbPath, sqlite3*& outDb, std::string*
         return false;
     }
     char* err = nullptr;
-    if (sqlite3_exec(outDb, "PRAGMA busy_timeout = 3000;", nullptr, nullptr, &err) != SQLITE_OK) {
+    if (sqlite3_exec(outDb, "PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;", nullptr, nullptr, &err) != SQLITE_OK) {
         if (errorMessage) *errorMessage = err ? err : sqlite3_errmsg(outDb);
         sqlite3_free(err);
         sqlite3_close(outDb);
@@ -796,13 +815,21 @@ std::unique_ptr<VisualizationService::PooledConnection> VisualizationService::ac
         if (!openReadOnlyHandle(dbPath_, conn->db, errOut)) return nullptr;
 
         int userVersion = -1;
-        if (!queryScalarIntRo(conn->db, "PRAGMA user_version;", userVersion) || userVersion != 2) {
+        std::string pragmaErr;
+        if (!queryScalarIntRo(conn->db, "PRAGMA user_version;", userVersion, &pragmaErr)) {
+            if (errOut) {
+                *errOut = "failed to inspect keyrecord database schema: " + pragmaErr;
+            }
+            return nullptr;
+        }
+        if (userVersion != 2) {
             int hasLegacyKeys = 0;
             queryScalarIntRo(conn->db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='keys';", hasLegacyKeys);
             if (errOut) {
                 *errOut = hasLegacyKeys > 0
                     ? "legacy v1 keyrecord database detected; run scripts/migrate_v1_to_v2.py to upgrade to v2"
-                    : "invalid keyrecord database schema: expected user_version = 2";
+                    : "invalid keyrecord database schema: expected user_version = 2 (got " +
+                          std::to_string(userVersion) + ")";
             }
             return nullptr;
         }

@@ -599,7 +599,10 @@ bool testV1ToV2MigrationScript(const std::filesystem::path& tempDir) {
 
     std::string openErr;
     auto service = VisualizationService::open(dstUtf8, &openErr);
-    ok = expect(service != nullptr, "VisualizationService must open migrated v2 database") && ok;
+    if (!expect(service != nullptr, "VisualizationService must open migrated v2 database")) {
+        std::cerr << "  error: " << openErr << "\n";
+        ok = false;
+    }
     if (service) {
         ok = expectEqual(
                  service->handleRequest("GET", "/api/info").bodyView(),
@@ -637,7 +640,10 @@ bool testV1ToV2MigrationScript(const std::filesystem::path& tempDir) {
     ok = expect(std::filesystem::exists(backupPath), "--in-place migration must create .v1.bak backup") && ok;
 
     auto inPlaceService = VisualizationService::open(srcUtf8, &openErr);
-    ok = expect(inPlaceService != nullptr, "In-place migrated DB must open cleanly in VisualizationService") && ok;
+    if (!expect(inPlaceService != nullptr, "In-place migrated DB must open cleanly in VisualizationService")) {
+        std::cerr << "  error: " << openErr << "\n";
+        ok = false;
+    }
     if (inPlaceService) {
         ok = expectEqual(
                  inPlaceService->handleRequest("GET", "/api/info").bodyView(),
