@@ -24,7 +24,7 @@ jobs:
             preset: linux-x64
             package: keyrecord-linux-x64.tar.gz
           - name: darwin-arm64
-            os: macos-14
+            os: macos-15
             preset: macos-arm64
             package: keyrecord-darwin-arm64.tar.gz
 
